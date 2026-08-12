@@ -122,7 +122,7 @@ public func fluidaudio_initialize_kokoro_with_compute_units(
 }
 
 /// Synthesize `text` with `voice` at `speed`; returns a complete WAV byte buffer
-/// (24 kHz mono 16-bit PCM (i16), peak-normalized) via `outBytes`/`outLen`. The caller owns the buffer and must
+/// (24 kHz mono 16-bit PCM (i16), at the model's native level) via `outBytes`/`outLen`. The caller owns the buffer and must
 /// free it with `fluidaudio_kokoro_free_bytes`.
 @_cdecl("fluidaudio_kokoro_synthesize")
 public func fluidaudio_kokoro_synthesize(
@@ -194,6 +194,62 @@ public func fluidaudio_kokoro_set_english_lexicon(
 
 @_cdecl("fluidaudio_kokoro_free_bytes")
 public func fluidaudio_kokoro_free_bytes(_ p: UnsafeMutablePointer<UInt8>?) {
+    p?.deallocate()
+}
+
+/// Synthesize `text` with `voice` at `speed`; returns the chain's raw fp32
+/// samples via `outSamples`/`outCount` and their rate via `outSampleRate`.
+///
+/// Same audio as `fluidaudio_kokoro_synthesize` one step earlier in the chain:
+/// fp32 rather than the WAV path's 16-bit PCM. Since FluidAudio 0.15.7 both
+/// paths sit at the model's native level (the WAV wrapper no longer
+/// peak-normalizes). The caller owns the buffer and must free it with
+/// `fluidaudio_kokoro_free_samples`.
+@_cdecl("fluidaudio_kokoro_synthesize_samples")
+public func fluidaudio_kokoro_synthesize_samples(
+    _ ptr: UnsafeMutableRawPointer?,
+    _ text: UnsafePointer<CChar>?,
+    _ voice: UnsafePointer<CChar>?,
+    _ speed: Float,
+    _ outSamples: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    _ outCount: UnsafeMutablePointer<UInt>?,
+    _ outSampleRate: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    // Every output pointer is required: without them the caller can neither
+    // receive the buffer nor interpret it, and allocating anyway would leak.
+    guard let ptr = ptr, let text = text, let outSamples = outSamples, let outCount = outCount,
+        let outSampleRate = outSampleRate
+    else {
+        return KokoroStatus.failed
+    }
+    outSamples.pointee = nil
+    outCount.pointee = 0
+    outSampleRate.pointee = 0
+    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
+    let textString = String(cString: text)
+    let voiceString = voice.map { String(cString: $0) } ?? "af_heart"
+    do {
+        let (samples, sampleRate) = try bridge.synthesizeKokoroSamples(
+            text: textString, voice: voiceString, speed: speed)
+        // `allocate(capacity: 0)` is legal but its pointer must never be written
+        // through, so the copy is guarded on a real base address instead.
+        let buf = UnsafeMutablePointer<Float>.allocate(capacity: max(samples.count, 1))
+        samples.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                buf.update(from: base, count: src.count)
+            }
+        }
+        outSamples.pointee = buf
+        outCount.pointee = UInt(samples.count)
+        outSampleRate.pointee = UInt32(sampleRate)
+        return KokoroStatus.ok
+    } catch {
+        return kokoroFailure("Kokoro synthesize error", error)
+    }
+}
+
+@_cdecl("fluidaudio_kokoro_free_samples")
+public func fluidaudio_kokoro_free_samples(_ p: UnsafeMutablePointer<Float>?) {
     p?.deallocate()
 }
 

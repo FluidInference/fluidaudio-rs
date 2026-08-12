@@ -246,6 +246,45 @@ class FluidAudioBridgeInternal {
         return data
     }
 
+    /// Synthesize `text` and return the chain's raw fp32 samples plus their rate.
+    ///
+    /// `synthesizeDetailed` is `KokoroAneManager.synthesize` one step earlier,
+    /// before the 16-bit WAV wrapper. Since FluidAudio 0.15.7 that wrapper no
+    /// longer peak-normalizes any variant, so the two differ in format, not level.
+    func synthesizeKokoroSamples(text: String, voice: String, speed: Float) throws -> (
+        samples: [Float], sampleRate: Int
+    ) {
+        guard let manager = kokoroManager else {
+            throw BridgeError.notInitialized
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: KokoroAneSynthesisResult?
+        var synthError: Error?
+
+        Task {
+            do {
+                result = try await manager.synthesizeDetailed(
+                    text: text, voice: voice, speed: speed)
+            } catch {
+                synthError = error
+            }
+            semaphore.signal()
+        }
+
+        semaphore.wait()
+
+        if let error = synthError {
+            throw error
+        }
+
+        guard let result = result else {
+            throw BridgeError.noResult
+        }
+
+        return (result.samples, result.sampleRate)
+    }
+
     func isKokoroAvailable() -> Bool {
         return kokoroManager != nil
     }
