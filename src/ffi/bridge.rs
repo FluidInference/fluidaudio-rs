@@ -214,6 +214,31 @@ extern "C" {
         count: usize,
     ) -> i32;
 
+    // Cohere Transcribe 2.0 Nano
+    fn fluidaudio_initialize_cohere(
+        bridge: *mut std::ffi::c_void,
+        model_dir: *const i8,
+        out_error: *mut *mut i8,
+    ) -> i32;
+    fn fluidaudio_is_cohere_available(bridge: *mut std::ffi::c_void) -> i32;
+    fn fluidaudio_cohere_transcribe_file(
+        bridge: *mut std::ffi::c_void,
+        path: *const i8,
+        lang: *const i8,
+        mode: i32,
+        out_text: *mut *mut i8,
+        out_error: *mut *mut i8,
+    ) -> i32;
+    fn fluidaudio_cohere_transcribe_samples(
+        bridge: *mut std::ffi::c_void,
+        samples: *const f32,
+        count: usize,
+        lang: *const i8,
+        mode: i32,
+        out_text: *mut *mut i8,
+        out_error: *mut *mut i8,
+    ) -> i32;
+
     // Model-path diarization (loads from a pre-staged .mlpackage, no download)
     fn fluidaudio_diarize_file_with_models(
         bridge: *mut std::ffi::c_void,
@@ -447,6 +472,55 @@ impl KokoroError {
     }
 }
 
+/// Why a Cohere entry point failed (Swift `CohereStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohereFailure {
+    NotInitialized,
+    /// A bad argument: an unsupported language, or an incomplete model dir.
+    InvalidArgument,
+    Failed,
+}
+
+/// A failed Cohere call: its classified reason and Swift's message.
+#[derive(Debug, Clone)]
+pub struct CohereError {
+    pub failure: CohereFailure,
+    pub message: String,
+}
+
+impl CohereError {
+    fn new(failure: CohereFailure, message: impl Into<String>) -> Self {
+        Self {
+            failure,
+            message: message.into(),
+        }
+    }
+
+    fn from_status(status: i32, message: Option<String>) -> Self {
+        let failure = match status {
+            -2 => CohereFailure::NotInitialized,
+            -3 => CohereFailure::InvalidArgument,
+            _ => CohereFailure::Failed,
+        };
+        Self::new(
+            failure,
+            message.unwrap_or_else(|| format!("Cohere call failed with status {status}")),
+        )
+    }
+}
+
+/// Takes ownership of a Swift `strdup` string.
+fn take_swift_string(ptr: *mut i8) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { fluidaudio_free_string(ptr) };
+    Some(s)
+}
+
 /// Safe wrapper for the FluidAudio bridge
 pub struct FluidAudioBridge {
     ptr: *mut std::ffi::c_void,
@@ -673,6 +747,93 @@ impl FluidAudioBridge {
             Ok(())
         } else {
             Err(KokoroError::new(result, "set the English lexicon"))
+        }
+    }
+
+    pub fn initialize_cohere(&self, model_dir: &str) -> Result<(), CohereError> {
+        let c_dir = CString::new(model_dir).map_err(|_| {
+            CohereError::new(
+                CohereFailure::InvalidArgument,
+                format!("Cohere model dir {model_dir:?} contains a NUL byte"),
+            )
+        })?;
+        let mut out_error: *mut i8 = std::ptr::null_mut();
+        let status =
+            unsafe { fluidaudio_initialize_cohere(self.ptr, c_dir.as_ptr(), &mut out_error) };
+        let message = take_swift_string(out_error);
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(CohereError::from_status(status, message))
+        }
+    }
+
+    pub fn is_cohere_available(&self) -> bool {
+        unsafe { fluidaudio_is_cohere_available(self.ptr) != 0 }
+    }
+
+    /// `mode`: 0 verbatim, 1 clean.
+    pub fn cohere_transcribe_file(
+        &self,
+        path: &str,
+        language: Option<&str>,
+        mode: i32,
+    ) -> Result<String, CohereError> {
+        let c_path = CString::new(path).map_err(|_| {
+            CohereError::new(
+                CohereFailure::InvalidArgument,
+                format!("path {path:?} contains a NUL byte"),
+            )
+        })?;
+        self.cohere_call(language, |lang, text, error| unsafe {
+            fluidaudio_cohere_transcribe_file(self.ptr, c_path.as_ptr(), lang, mode, text, error)
+        })
+    }
+
+    pub fn cohere_transcribe_samples(
+        &self,
+        samples: &[f32],
+        language: Option<&str>,
+        mode: i32,
+    ) -> Result<String, CohereError> {
+        self.cohere_call(language, |lang, text, error| unsafe {
+            fluidaudio_cohere_transcribe_samples(
+                self.ptr,
+                samples.as_ptr(),
+                samples.len(),
+                lang,
+                mode,
+                text,
+                error,
+            )
+        })
+    }
+
+    fn cohere_call(
+        &self,
+        language: Option<&str>,
+        call: impl FnOnce(*const i8, *mut *mut i8, *mut *mut i8) -> i32,
+    ) -> Result<String, CohereError> {
+        let c_lang = language
+            .map(|code| {
+                CString::new(code).map_err(|_| {
+                    CohereError::new(
+                        CohereFailure::InvalidArgument,
+                        format!("unsupported Cohere language {code:?}"),
+                    )
+                })
+            })
+            .transpose()?;
+        let lang_ptr = c_lang.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        let mut out_text: *mut i8 = std::ptr::null_mut();
+        let mut out_error: *mut i8 = std::ptr::null_mut();
+        let status = call(lang_ptr, &mut out_text, &mut out_error);
+        let text = take_swift_string(out_text);
+        let message = take_swift_string(out_error);
+        if status == 0 {
+            Ok(text.unwrap_or_default())
+        } else {
+            Err(CohereError::from_status(status, message))
         }
     }
 
