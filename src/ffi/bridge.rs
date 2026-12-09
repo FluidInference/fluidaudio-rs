@@ -7,6 +7,7 @@
 extern "C" {
     // Constructor / Destructor
     fn fluidaudio_bridge_create() -> *mut std::ffi::c_void;
+    fn fluidaudio_bridge_create_with_models_dir(dir: *const i8) -> *mut std::ffi::c_void;
     fn fluidaudio_bridge_destroy(bridge: *mut std::ffi::c_void);
 
     // ASR
@@ -239,6 +240,18 @@ unsafe impl Sync for FluidAudioBridge {}
 impl FluidAudioBridge {
     pub fn new() -> Option<Self> {
         let ptr = unsafe { fluidaudio_bridge_create() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    /// Roots Parakeet ASR, the KokoroAne chain and the compiled-Sortformer cache at `dir`;
+    /// see `FluidAudio::with_models_dir` for what stays at the platform defaults.
+    pub fn new_with_models_dir(dir: &str) -> Option<Self> {
+        let c_dir = std::ffi::CString::new(dir).ok()?;
+        let ptr = unsafe { fluidaudio_bridge_create_with_models_dir(c_dir.as_ptr()) };
         if ptr.is_null() {
             None
         } else {
