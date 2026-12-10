@@ -7,13 +7,6 @@ import Foundation
 // @_cdecl pattern in FluidAudioBridge.swift: recover the bridge from the opaque
 // pointer, call the (synchronous) internal method, marshal the result out.
 
-/// Emit a diagnostic to stderr. `synthesize` returns raw WAV bytes that callers
-/// typically stream to stdout (see examples/kokoro.rs), so diagnostics must not
-/// go to stdout or they corrupt the audio stream.
-private func kokoroLog(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
-}
-
 /// Shared body of both init entry points. `computeUnits` is the kebab-case preset
 /// name `TtsComputeUnitPreset(cliValue:)` accepts (`default`, `all-ane`,
 /// `cpu-and-gpu`, `cpu-only`). NULL or empty keeps the backend's empirical
@@ -37,7 +30,7 @@ private func initializeKokoro(
     } else if let parsed = TtsComputeUnitPreset(cliValue: unitsString) {
         preset = parsed
     } else {
-        kokoroLog(
+        bridgeLog(
             "Kokoro init error: unknown compute-units preset '\(unitsString)' "
                 + "(expected one of: \(TtsComputeUnitPreset.allCases.map(\.cliValue).joined(separator: ", ")))")
         return -1
@@ -47,7 +40,7 @@ private func initializeKokoro(
         try bridge.initializeKokoro(defaultVoice: voice, lang: langString, computeUnits: preset)
         return 0
     } catch {
-        kokoroLog("Kokoro init error: \(error)")
+        bridgeLog("Kokoro init error: \(error)")
         return -1
     }
 }
@@ -108,7 +101,7 @@ public func fluidaudio_kokoro_synthesize(
         outLen.pointee = UInt(count)
         return 0
     } catch {
-        kokoroLog("Kokoro synthesize error: \(error)")
+        bridgeLog("Kokoro synthesize error: \(error)")
         return -1
     }
 }

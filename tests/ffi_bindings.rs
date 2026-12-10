@@ -6,6 +6,7 @@
 //!   * Pre-init availability checks return `false` instead of panicking
 //!   * Strings allocated in Swift survive the round trip into Rust
 //!   * Error paths (missing files) are reported instead of segfaulting
+//!   * Bridge diagnostics go to stderr, never stdout
 //!
 //! Tests that require network downloads or compiled CoreML models are guarded
 //! with `#[ignore]` and can be run via:
@@ -144,6 +145,43 @@ fn vad_process_errors_before_init() {
     assert!(audio
         .vad_process_file("/this/path/definitely/does/not/exist.wav")
         .is_err());
+}
+
+/// Bridge error diagnostics go to stderr: embedders stream WAV bytes, transcripts or JSON on
+/// stdout, and a stray line there corrupts that output (#26). Swift writes to fd 1 and fd 2
+/// directly, past libtest's capture, so the failing calls run in a child copy of this test
+/// binary whose pipes are inspected.
+#[test]
+fn bridge_errors_are_reported_on_stderr_not_stdout() {
+    const CHILD: &str = "FLUIDAUDIO_RS_STDIO_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let audio = FluidAudio::new().expect("bridge creation");
+        assert!(audio.streaming_asr_start().is_err());
+        assert!(audio.vad_process_samples(&[0.0_f32; 4096]).is_err());
+        return;
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", "bridge_errors_are_reported_on_stderr_not_stdout"])
+        .env(CHILD, "1")
+        .output()
+        .expect("re-run this test in a child process");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        child.status.success(),
+        "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for message in ["Streaming ASR start error", "VAD process samples error"] {
+        assert!(
+            !stdout.contains(message),
+            "{message:?} reached stdout:\n{stdout}"
+        );
+        assert!(
+            stderr.contains(message),
+            "{message:?} missing from stderr:\n{stderr}"
+        );
+    }
 }
 
 /// VAD `process_file` validates the path on the Rust side and returns

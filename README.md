@@ -194,6 +194,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 First initialization downloads and compiles ML models (~500MB total). This can take 20-30 seconds as Apple's Neural Engine compiles the models. Subsequent loads use cached compilations (~1 second).
 
+## Console Output
+
+The bridge writes its diagnostics (for example `Transcribe error: ...`) to stderr, so a program can stream WAV bytes, transcripts or JSON on stdout. Apple's Core ML runtime prints its own lines, such as `E5RT encountered an STL exception ...`, and these can reach stdout during diarization teardown and between streaming ASR calls, sometimes after the call has returned. If stdout must carry only your data, keep a duplicate of fd 1 for that data and point fd 1 at stderr before creating `FluidAudio`:
+
+```rust
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::FromRawFd;
+
+// Requires the `libc` crate. Do this once, before any FluidAudio call.
+let mut data_out = unsafe { File::from_raw_fd(libc::dup(1)) };
+unsafe { libc::dup2(2, 1) };
+// Anything printed to fd 1 from here on, including Core ML's lines, goes to stderr.
+data_out.write_all(b"your WAV bytes or JSON")?;
+```
+
 ## Platform Support
 
 | Platform | Status |
