@@ -36,7 +36,7 @@ public func fluidaudio_diarize_file_with_models(
         )
         return 0
     } catch {
-        print("Diarize (model path) error: \(error)")
+        bridgeLog("Diarize (model path) error: \(error)")
         return -1
     }
 }
@@ -59,7 +59,7 @@ public func fluidaudio_compile_diarization_model(
         try bridge.compileDiarizationModel(modelPath: String(cString: modelPath))
         return 0
     } catch {
-        print("Compile diarization model error: \(error)")
+        bridgeLog("Compile diarization model error: \(error)")
         return -1
     }
 }
