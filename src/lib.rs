@@ -38,7 +38,10 @@ use std::path::Path;
 use thiserror::Error;
 
 // Re-export FFI types
-pub use ffi::{AsrResult, DiarizationSegment, SystemInfo, VadFrame};
+pub use ffi::{
+    AsrResult, DiarizationSegment, DiarizeCancelToken, DiarizeEvent, DiarizeOutcome,
+    DiarizeProgress, SystemInfo, VadFrame,
+};
 
 /// Errors that can occur when using FluidAudio
 #[derive(Error, Debug)]
@@ -55,6 +58,13 @@ pub enum FluidAudioError {
     #[error("Audio file not found: {0}")]
     FileNotFound(String),
 
+    /// A model asset was absent and [`set_offline_mode`] blocked fetching it.
+    /// Distinct from [`Self::FileNotFound`], which is about the caller's own
+    /// audio input: this one is fixed by staging the asset, not by pointing
+    /// somewhere else.
+    #[error("Model assets unavailable while offline: {0}")]
+    AssetsUnavailable(String),
+
     #[error("Swift bridge error: {0}")]
     BridgeError(String),
 }
@@ -63,6 +73,56 @@ impl From<String> for FluidAudioError {
     fn from(s: String) -> Self {
         FluidAudioError::BridgeError(s)
     }
+}
+
+impl From<ffi::KokoroError> for FluidAudioError {
+    fn from(e: ffi::KokoroError) -> Self {
+        match e.failure {
+            ffi::KokoroFailure::NotInitialized => FluidAudioError::NotInitialized(e.message),
+            ffi::KokoroFailure::AssetsUnavailable => FluidAudioError::AssetsUnavailable(e.message),
+            ffi::KokoroFailure::Failed => FluidAudioError::BridgeError(e.message),
+        }
+    }
+}
+
+/// Turn FluidAudio's offline-only enforcement on or off, process-wide.
+///
+/// With it on, `ModelHub.download`, `fetchFile`, `fetchWithAuth`, the HF tree
+/// walk and `loadModels`' retry-with-redownload fallback all fail instead of
+/// reaching HuggingFace; a Kokoro call that needed one of them comes back as
+/// [`FluidAudioError::AssetsUnavailable`]. Upstream reads the flag per request,
+/// so set it before touching any loader — flipping it mid-download only stops
+/// the next one.
+///
+/// # Why this is two mechanisms
+///
+/// Upstream's flag alone leaves a hole: at FluidAudio 0.15.7 `AssetDownloader`
+/// uses the shared session and consults no flag, so `ensureVoicePack`,
+/// `ensureEnglishLexicon`, `ensureMandarinG2P`, `ensureMandarinJiebaHmm` and
+/// `ensureMandarinG2pw` would still reach the network. They all build their URLs
+/// through `ModelRegistry.resolveModel`, so this also repoints
+/// `ModelRegistry.baseURL` at an unresolvable scheme — see
+/// [`model_registry_base_url`] — which fails them locally and instantly. Each is
+/// best-effort upstream, so they degrade to dict-only Mandarin / BART-only
+/// English rather than erroring.
+///
+/// Enforcement is not a substitute for having the assets: an application still
+/// has to stage what it needs. This only guarantees that a gap surfaces as a
+/// failure instead of as a download.
+pub fn set_offline_mode(enabled: bool) {
+    ffi::set_offline_mode(enabled)
+}
+
+/// Current state of the process-global offline flag.
+pub fn offline_mode() -> bool {
+    ffi::offline_mode()
+}
+
+/// The registry base every FluidAudio download URL is built from — HuggingFace
+/// unless a mirror was configured, and an unresolvable scheme while
+/// [`set_offline_mode`] is on.
+pub fn model_registry_base_url() -> String {
+    ffi::model_registry_base_url()
 }
 
 /// CoreML compute-unit preset for the Kokoro TTS pipeline.
@@ -93,6 +153,54 @@ impl KokoroComputeUnits {
             Self::AllAne => "all-ane",
             Self::CpuAndGpu => "cpu-and-gpu",
             Self::CpuOnly => "cpu-only",
+        }
+    }
+}
+
+/// CoreML compute units the Sortformer diarization model is loaded on.
+///
+/// Unlike [`KokoroComputeUnits`] these are plain `MLComputeUnits` values, not a
+/// FluidAudio preset — the binding loads the `MLModel` itself, so it sets the
+/// configuration directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiarizeComputeUnits {
+    /// `MLComputeUnits.all` — CoreML picks per operation, Neural Engine included.
+    #[default]
+    All,
+    /// `.cpuAndNeuralEngine`, excluding the GPU.
+    CpuAndAne,
+    /// `.cpuAndGPU` — skips the ANE entirely, and with it the ~105 s first-load
+    /// ANE program compile.
+    CpuAndGpu,
+    /// `.cpuOnly`. Roughly 4x slower than `.all` on Apple Silicon.
+    CpuOnly,
+}
+
+impl DiarizeComputeUnits {
+    /// Canonical kebab-case name, as the Swift side parses it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CpuAndAne => "cpu-and-ane",
+            Self::CpuAndGpu => "cpu-and-gpu",
+            Self::CpuOnly => "cpu-only",
+        }
+    }
+}
+
+impl std::str::FromStr for DiarizeComputeUnits {
+    type Err = FluidAudioError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "cpu-and-ane" | "ane" | "neural-engine" => Ok(Self::CpuAndAne),
+            "cpu-and-gpu" | "cpuandgpu" | "gpu" => Ok(Self::CpuAndGpu),
+            "cpu-only" | "cpu" | "cpuonly" => Ok(Self::CpuOnly),
+            other => Err(FluidAudioError::BridgeError(format!(
+                "unknown diarization compute-units preset '{other}' \
+                 (expected: all, cpu-and-ane, cpu-and-gpu, cpu-only)"
+            ))),
         }
     }
 }
@@ -465,6 +573,47 @@ impl FluidAudio {
             .map_err(FluidAudioError::from)
     }
 
+    /// [`Self::diarize_file_with_models`] with progress reporting, cancellation and a
+    /// choice of compute units.
+    ///
+    /// `observer` fires from the diarizer's own thread while this one is parked, which
+    /// is what makes a caller-side stall detector possible.
+    /// [`DiarizeEvent::ModelReady`] arrives exactly once, after the `MLModel` load —
+    /// cold, the ~105 s ANE program compile, and not interruptible — and before any
+    /// audio is read. [`DiarizeEvent::Progress`] then fires once per processed chunk,
+    /// roughly 11/s on `.all` and 3/s on `.cpuOnly`. The gap between the two covers
+    /// reading and resampling the whole file, so it grows with the audio while the load
+    /// ahead of it does not: budget them separately.
+    ///
+    /// Cancelling via `cancel` returns [`DiarizeOutcome::Cancelled`] rather than an
+    /// error: the caller asked for it, so it is not a failure.
+    pub fn diarize_file_with_models_controlled<P: AsRef<Path>, Q: AsRef<Path>>(
+        &self,
+        audio: P,
+        model_path: Q,
+        compute_units: DiarizeComputeUnits,
+        cancel: Option<&DiarizeCancelToken>,
+        observer: Option<&mut (dyn FnMut(DiarizeEvent) + Send)>,
+    ) -> Result<DiarizeOutcome, FluidAudioError> {
+        let audio_str = audio.as_ref().to_string_lossy();
+        if !audio.as_ref().exists() {
+            return Err(FluidAudioError::FileNotFound(audio_str.to_string()));
+        }
+        let model_str = model_path.as_ref().to_string_lossy();
+        if !model_path.as_ref().exists() {
+            return Err(FluidAudioError::FileNotFound(model_str.to_string()));
+        }
+        self.bridge
+            .diarize_file_with_models_controlled(
+                &audio_str,
+                &model_str,
+                compute_units.as_str(),
+                cancel,
+                observer,
+            )
+            .map_err(FluidAudioError::from)
+    }
+
     /// Pre-compile the Sortformer `.mlpackage` and warm it, so the first real
     /// diarization is fast. The compiled `.mlmodelc` is written to a writable
     /// per-user cache directory (keyed by a fingerprint of the model — its path,
@@ -583,6 +732,22 @@ impl FluidAudio {
     /// Check if Kokoro TTS is initialized and ready.
     pub fn is_kokoro_available(&self) -> bool {
         self.bridge.is_kokoro_available()
+    }
+
+    /// Install (or clear) caller-supplied English pronunciation overrides —
+    /// FluidAudio's `KokoroAneManager.setEnglishCustomLexicon(_:)`.
+    ///
+    /// Entries are `(word, IPA)` pairs, e.g. `("JSON", "ˈdʒeɪsən")`. An empty
+    /// slice clears the table. Call after [`init_kokoro`](Self::init_kokoro);
+    /// before it, this returns an error. Only the English KokoroAne variant
+    /// reads it; Mandarin has its own hook.
+    pub fn set_kokoro_english_lexicon(
+        &self,
+        entries: &[(&str, &str)],
+    ) -> Result<(), FluidAudioError> {
+        self.bridge
+            .set_kokoro_english_lexicon(entries)
+            .map_err(FluidAudioError::from)
     }
 
     // ========== System Info ==========

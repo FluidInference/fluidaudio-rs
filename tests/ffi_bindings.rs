@@ -10,8 +10,15 @@
 //! Tests that require network downloads or compiled CoreML models are guarded
 //! with `#[ignore]` and can be run via:
 //!     cargo test --test ffi_bindings -- --ignored
+//!
+//! The run-time diarization tests need no download, only a staged Sortformer
+//! package named by `FLUIDAUDIO_TEST_DIARIZE_MODEL` /
+//! `FLUIDAUDIO_TEST_DIARIZE_AUDIO`; they are ignored, and fail when run without it.
 
-use fluidaudio_rs::{FluidAudio, FluidAudioError};
+use fluidaudio_rs::{
+    DiarizeCancelToken, DiarizeComputeUnits, DiarizeEvent, DiarizeOutcome, DiarizeProgress,
+    FluidAudio, FluidAudioError, KokoroComputeUnits,
+};
 
 /// The bridge can be created and dropped without panicking. Drop must not
 /// crash even if no `init_*` method was ever called.
@@ -52,12 +59,18 @@ fn cleanup_is_idempotent() {
 #[test]
 fn availability_is_false_before_init() {
     let audio = FluidAudio::new().expect("bridge creation");
-    assert!(!audio.is_asr_available(), "ASR should be unavailable pre-init");
+    assert!(
+        !audio.is_asr_available(),
+        "ASR should be unavailable pre-init"
+    );
     assert!(
         !audio.is_streaming_asr_available(),
         "streaming ASR should be unavailable pre-init"
     );
-    assert!(!audio.is_vad_available(), "VAD should be unavailable pre-init");
+    assert!(
+        !audio.is_vad_available(),
+        "VAD should be unavailable pre-init"
+    );
     assert!(
         !audio.is_diarization_available(),
         "diarization should be unavailable pre-init"
@@ -78,7 +91,10 @@ fn system_info_round_trips_swift_strings() {
         info.platform
     );
     assert!(!info.chip_name.is_empty(), "chip name should be populated");
-    assert!(info.memory_gb > 0.0, "memory should be reported as positive");
+    assert!(
+        info.memory_gb > 0.0,
+        "memory should be reported as positive"
+    );
 }
 
 /// `is_apple_silicon()` reads `SystemInfo.isAppleSilicon` from Swift and
@@ -86,7 +102,10 @@ fn system_info_round_trips_swift_strings() {
 #[test]
 fn is_apple_silicon_matches_system_info() {
     let audio = FluidAudio::new().expect("bridge creation");
-    assert_eq!(audio.is_apple_silicon(), audio.system_info().is_apple_silicon);
+    assert_eq!(
+        audio.is_apple_silicon(),
+        audio.system_info().is_apple_silicon
+    );
 }
 
 /// `is_intel_mac()` and `is_apple_silicon()` must be mutually exclusive: a
@@ -274,13 +293,8 @@ fn asr_transcribe_file_is_stateless_across_calls() {
     let audio = FluidAudio::new().expect("bridge creation");
     audio.init_asr().expect("ASR init");
 
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/hello.wav");
-    assert!(
-        fixture.exists(),
-        "fixture not found at {:?}",
-        fixture
-    );
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello.wav");
+    assert!(fixture.exists(), "fixture not found at {:?}", fixture);
 
     let first = audio.transcribe_file(&fixture).expect("first transcribe");
     let second = audio.transcribe_file(&fixture).expect("second transcribe");
@@ -368,4 +382,204 @@ fn models_dir_receives_the_kokoro_repo() {
         root.display(),
         std::fs::read_dir(&root).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
     );
+}
+
+/// The English lexicon lives on the Kokoro manager, so installing one before
+/// `init_kokoro` must fail rather than quietly drop the caller's pronunciations.
+/// Needs no models — the guard runs before any Swift model work.
+#[test]
+fn english_lexicon_without_kokoro_is_an_error() {
+    let audio = FluidAudio::new().expect("bridge creation");
+    let err = audio
+        .set_kokoro_english_lexicon(&[("JSON", "ˈdʒeɪsən")])
+        .expect_err("lexicon before init must fail");
+    assert!(
+        matches!(err, FluidAudioError::NotInitialized(_)),
+        "unexpected error variant: {err:?}"
+    );
+}
+
+/// A custom pronunciation reaches the synthesizer: the same word renders
+/// differently once its IPA is overridden. Runs on CPU+GPU so it works where no
+/// ANE is exposed; downloads ~200 MB if Kokoro was never fetched.
+#[test]
+#[ignore]
+fn english_lexicon_changes_the_synthesized_audio() {
+    let audio = FluidAudio::new().expect("bridge");
+    audio
+        .init_kokoro_with_compute_units("af_heart", "en-us", KokoroComputeUnits::CpuAndGpu)
+        .expect("kokoro init on cpu+gpu");
+
+    let plain = audio
+        .synthesize_kokoro("JSON", "af_heart", 1.0)
+        .expect("synthesis without an override");
+
+    audio
+        .set_kokoro_english_lexicon(&[("JSON", "ˈdʒeɪsən")])
+        .expect("install the override");
+    let overridden = audio
+        .synthesize_kokoro("JSON", "af_heart", 1.0)
+        .expect("synthesis with an override");
+
+    assert_ne!(
+        plain, overridden,
+        "the custom lexicon did not reach the English G2P"
+    );
+}
+
+/// The controlled diarize entry point validates paths on the Rust side, like the
+/// plain one, so a bad path never reaches Swift.
+#[test]
+fn controlled_diarize_returns_file_not_found() {
+    let audio = FluidAudio::new().expect("bridge creation");
+    let err = audio
+        .diarize_file_with_models_controlled(
+            "/this/path/definitely/does/not/exist.wav",
+            "/this/path/definitely/does/not/exist.mlpackage",
+            DiarizeComputeUnits::All,
+            None,
+            None,
+        )
+        .expect_err("controlled diarize with missing audio must error");
+    assert!(matches!(err, FluidAudioError::FileNotFound(_)));
+}
+
+/// A cancel requested before the call starts must be honoured — the token is
+/// sticky, so the race between "start diarizing" and "stop" cannot be lost.
+///
+/// Runs against the caller's staged Sortformer package via
+/// `FLUIDAUDIO_TEST_DIARIZE_MODEL`; without it there is nothing to diarize.
+#[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
+fn diarize_honours_a_cancel_requested_before_the_call() {
+    let (audio_path, model_path) = diarize_test_inputs();
+    let audio = FluidAudio::new().expect("bridge");
+    let token = DiarizeCancelToken::new();
+    token.cancel();
+
+    let outcome = audio
+        .diarize_file_with_models_controlled(
+            &audio_path,
+            &model_path,
+            DiarizeComputeUnits::All,
+            Some(&token),
+            None,
+        )
+        .expect("a cancelled diarize is not an error");
+    assert!(matches!(outcome, DiarizeOutcome::Cancelled));
+}
+
+/// The model-ready marker fires exactly once, before any chunk: that ordering is what
+/// lets a caller bound the model load and the audio processing separately.
+#[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
+fn diarize_signals_model_ready_before_the_first_chunk() {
+    let (audio_path, model_path) = diarize_test_inputs();
+    let audio = FluidAudio::new().expect("bridge");
+    let mut events: Vec<DiarizeEvent> = Vec::new();
+    let mut record = |e: DiarizeEvent| events.push(e);
+
+    let outcome = audio
+        .diarize_file_with_models_controlled(
+            &audio_path,
+            &model_path,
+            DiarizeComputeUnits::All,
+            None,
+            Some(&mut record),
+        )
+        .expect("diarize");
+
+    assert!(matches!(outcome, DiarizeOutcome::Completed(_)));
+    let ready_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, DiarizeEvent::ModelReady))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        ready_positions,
+        vec![0],
+        "ModelReady must arrive exactly once and first, got {} events",
+        events.len()
+    );
+}
+
+/// Progress fires per chunk and advances monotonically to the full sample count.
+#[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
+fn diarize_reports_monotonic_progress() {
+    let (audio_path, model_path) = diarize_test_inputs();
+    let audio = FluidAudio::new().expect("bridge");
+    let mut ticks: Vec<DiarizeProgress> = Vec::new();
+    let mut record = |e: DiarizeEvent| {
+        if let DiarizeEvent::Progress(p) = e {
+            ticks.push(p);
+        }
+    };
+
+    let outcome = audio
+        .diarize_file_with_models_controlled(
+            &audio_path,
+            &model_path,
+            DiarizeComputeUnits::All,
+            None,
+            Some(&mut record),
+        )
+        .expect("diarize");
+
+    assert!(matches!(outcome, DiarizeOutcome::Completed(_)));
+    assert!(!ticks.is_empty(), "expected at least one progress report");
+    assert!(
+        ticks
+            .windows(2)
+            .all(|w| w[0].chunks < w[1].chunks && w[0].processed_samples <= w[1].processed_samples),
+        "progress must advance monotonically: {ticks:?}"
+    );
+    // Progress counts whole chunks, so a partial trailing chunk leaves the last
+    // report short of the total (measured: 1466880/1478762, 99.2%). Callers must
+    // not treat "processed == total" as the completion signal.
+    let last = ticks.last().expect("checked non-empty");
+    let ratio = last.processed_samples as f64 / last.total_samples as f64;
+    assert!(
+        (0.98..=1.0).contains(&ratio),
+        "the final report should cover nearly all samples, got {last:?}"
+    );
+}
+
+/// Cancelling mid-run stops within a chunk instead of running to completion.
+#[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
+fn diarize_cancels_mid_run() {
+    let (audio_path, model_path) = diarize_test_inputs();
+    let audio = FluidAudio::new().expect("bridge");
+    let token = std::sync::Arc::new(DiarizeCancelToken::new());
+    let trip = std::sync::Arc::clone(&token);
+    let mut on_event = move |e: DiarizeEvent| {
+        if let DiarizeEvent::Progress(p) = e {
+            if p.chunks >= 3 {
+                trip.cancel();
+            }
+        }
+    };
+
+    let outcome = audio
+        .diarize_file_with_models_controlled(
+            &audio_path,
+            &model_path,
+            DiarizeComputeUnits::All,
+            Some(&token),
+            Some(&mut on_event),
+        )
+        .expect("a cancelled diarize is not an error");
+    assert!(matches!(outcome, DiarizeOutcome::Cancelled));
+}
+
+/// Audio and model paths for the diarization tests, from the caller's staged
+/// Sortformer package.
+fn diarize_test_inputs() -> (String, String) {
+    let model =
+        std::env::var("FLUIDAUDIO_TEST_DIARIZE_MODEL").expect("FLUIDAUDIO_TEST_DIARIZE_MODEL");
+    let audio =
+        std::env::var("FLUIDAUDIO_TEST_DIARIZE_AUDIO").expect("FLUIDAUDIO_TEST_DIARIZE_AUDIO");
+    (audio, model)
 }

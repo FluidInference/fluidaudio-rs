@@ -5,6 +5,11 @@
 // Raw FFI functions - called directly from Rust, implemented in Swift
 #[link(name = "FluidAudioBridge", kind = "static", modifiers = "-bundle")]
 extern "C" {
+    // Offline enforcement (process-global; upstream's flag is a static)
+    fn fluidaudio_set_offline_mode(enabled: i32);
+    fn fluidaudio_offline_mode() -> i32;
+    fn fluidaudio_model_registry_base_url() -> *mut i8;
+
     // Constructor / Destructor
     fn fluidaudio_bridge_create() -> *mut std::ffi::c_void;
     fn fluidaudio_bridge_create_with_models_dir(dir: *const i8) -> *mut std::ffi::c_void;
@@ -159,6 +164,12 @@ extern "C" {
     ) -> i32;
     fn fluidaudio_kokoro_free_bytes(p: *mut u8);
     fn fluidaudio_is_kokoro_available(bridge: *mut std::ffi::c_void) -> i32;
+    fn fluidaudio_kokoro_set_english_lexicon(
+        bridge: *mut std::ffi::c_void,
+        words: *const *const i8,
+        phonemes: *const *const i8,
+        count: usize,
+    ) -> i32;
 
     // Model-path diarization (loads from a pre-staged .mlpackage, no download)
     fn fluidaudio_diarize_file_with_models(
@@ -172,6 +183,26 @@ extern "C" {
         out_count: *mut u32,
     ) -> i32;
 
+    fn fluidaudio_diarize_file_with_models_controlled(
+        bridge: *mut std::ffi::c_void,
+        audio_path: *const i8,
+        model_path: *const i8,
+        compute_units: *const i8,
+        cancel_token: *mut std::ffi::c_void,
+        model_ready: Option<DiarizeModelReadyTrampoline>,
+        progress: Option<DiarizeProgressTrampoline>,
+        callback_context: *mut std::ffi::c_void,
+        out_speaker_ids: *mut *mut *mut i8,
+        out_start_times: *mut *mut f32,
+        out_end_times: *mut *mut f32,
+        out_quality_scores: *mut *mut f32,
+        out_count: *mut u32,
+    ) -> i32;
+
+    fn fluidaudio_diarize_cancel_token_new() -> *mut std::ffi::c_void;
+    fn fluidaudio_diarize_cancel(token: *mut std::ffi::c_void);
+    fn fluidaudio_diarize_cancel_token_free(token: *mut std::ffi::c_void);
+
     // Pre-compile the diarization .mlpackage into a writable per-user cache and
     // load it once (warm-up; populates the CoreML ANE/e5rt cache).
     fn fluidaudio_compile_diarization_model(
@@ -181,6 +212,197 @@ extern "C" {
 }
 
 use std::ffi::{CStr, CString};
+
+/// Swift-facing shape of the diarization progress callback.
+pub type DiarizeProgressTrampoline =
+    extern "C" fn(context: *mut std::ffi::c_void, processed: u64, total: u64, chunks: u32);
+
+/// Swift-facing shape of the one-shot model-ready callback.
+pub type DiarizeModelReadyTrampoline = extern "C" fn(context: *mut std::ffi::c_void);
+
+/// One diarization progress report: `processed_samples` of `total_samples` consumed
+/// after `chunks` model invocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiarizeProgress {
+    pub processed_samples: u64,
+    pub total_samples: u64,
+    pub chunks: u32,
+}
+
+/// What a controlled diarization reports while it runs.
+///
+/// [`Self::ModelReady`] arrives exactly once and separates the two costs a caller
+/// cannot otherwise tell apart: the model load ahead of it is fixed (cold, the ~105 s
+/// ANE compile), the audio read, resample and chunking after it scale with the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiarizeEvent {
+    ModelReady,
+    Progress(DiarizeProgress),
+}
+
+/// Handle for stopping an in-flight [`FluidAudioBridge::diarize_file_with_models_controlled`].
+///
+/// Cancelling is sticky and idempotent: it may be requested before the call starts,
+/// after it has returned, or several times. Only the chunk loop is interruptible, so a
+/// cancel landing during the model load takes effect when the load finishes.
+pub struct DiarizeCancelToken {
+    ptr: *mut std::ffi::c_void,
+}
+
+// The Swift token serializes every mutation behind its own lock; that is the whole
+// point of it, since one thread cancels while another is parked inside the diarize call.
+unsafe impl Send for DiarizeCancelToken {}
+unsafe impl Sync for DiarizeCancelToken {}
+
+impl DiarizeCancelToken {
+    pub fn new() -> Self {
+        Self {
+            ptr: unsafe { fluidaudio_diarize_cancel_token_new() },
+        }
+    }
+
+    pub fn cancel(&self) {
+        unsafe { fluidaudio_diarize_cancel(self.ptr) }
+    }
+
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.ptr
+    }
+}
+
+impl Default for DiarizeCancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DiarizeCancelToken {
+    fn drop(&mut self) {
+        unsafe { fluidaudio_diarize_cancel_token_free(self.ptr) }
+    }
+}
+
+extern "C" fn diarize_progress_trampoline(
+    context: *mut std::ffi::c_void,
+    processed: u64,
+    total: u64,
+    chunks: u32,
+) {
+    // SAFETY: see `deliver_diarize_event`.
+    unsafe {
+        deliver_diarize_event(
+            context,
+            DiarizeEvent::Progress(DiarizeProgress {
+                processed_samples: processed,
+                total_samples: total,
+                chunks,
+            }),
+        )
+    }
+}
+
+extern "C" fn diarize_model_ready_trampoline(context: *mut std::ffi::c_void) {
+    // SAFETY: see `deliver_diarize_event`.
+    unsafe { deliver_diarize_event(context, DiarizeEvent::ModelReady) }
+}
+
+/// # Safety
+///
+/// `context` must be the `&mut &mut dyn FnMut(DiarizeEvent)` parked on the caller's
+/// stack for the whole (synchronous) diarize call, or null. Swift invokes both
+/// trampolines from exactly one thread at a time — the model-ready marker fires before
+/// any chunk, and the diarizer holds its own lock across the chunk loop.
+unsafe fn deliver_diarize_event(context: *mut std::ffi::c_void, event: DiarizeEvent) {
+    if context.is_null() {
+        return;
+    }
+    let callback = unsafe { &mut *(context as *mut &mut (dyn FnMut(DiarizeEvent) + Send)) };
+    callback(event);
+}
+
+/// Outcome of a cancellable diarization.
+#[derive(Debug)]
+pub enum DiarizeOutcome {
+    Completed(Vec<DiarizationSegment>),
+    Cancelled,
+}
+
+/// Turn FluidAudio's offline-only enforcement on or off. Process-global —
+/// upstream's `ModelHub.offlineMode` is a static, and it is read per request,
+/// so this must be set before any loader is touched.
+pub fn set_offline_mode(enabled: bool) {
+    unsafe { fluidaudio_set_offline_mode(i32::from(enabled)) }
+}
+
+/// Current state of the process-global offline flag.
+pub fn offline_mode() -> bool {
+    unsafe { fluidaudio_offline_mode() != 0 }
+}
+
+/// The registry base every FluidAudio download URL is built from.
+pub fn model_registry_base_url() -> String {
+    // SAFETY: Swift hands back a `strdup`'d NUL-terminated string, or null on
+    // allocation failure; ownership transfers here and is released below.
+    unsafe {
+        let raw = fluidaudio_model_registry_base_url();
+        if raw.is_null() {
+            return String::new();
+        }
+        let owned = CStr::from_ptr(raw).to_string_lossy().into_owned();
+        fluidaudio_free_string(raw);
+        owned
+    }
+}
+
+/// Why a Kokoro entry point failed. The Swift side returns a status code
+/// (`KokoroStatus`) rather than a message, so this is the whole of what
+/// crosses the boundary; the detail is on stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KokoroFailure {
+    /// The engine was not initialized (call `initialize_kokoro` first).
+    NotInitialized,
+    /// A model asset was missing and offline mode blocked fetching it.
+    AssetsUnavailable,
+    /// Anything else; see the `Kokoro …: <error>` line on stderr.
+    Failed,
+}
+
+impl KokoroFailure {
+    fn from_status(status: i32) -> Self {
+        match status {
+            -2 => Self::NotInitialized,
+            -3 => Self::AssetsUnavailable,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// A failed Kokoro call: the classified reason plus the operation that hit it.
+#[derive(Debug, Clone)]
+pub struct KokoroError {
+    pub failure: KokoroFailure,
+    pub message: String,
+}
+
+impl KokoroError {
+    fn new(status: i32, operation: &str) -> Self {
+        let failure = KokoroFailure::from_status(status);
+        let message = match failure {
+            KokoroFailure::NotInitialized => format!("{operation}: Kokoro is not initialized"),
+            KokoroFailure::AssetsUnavailable => {
+                format!("{operation}: model assets are missing and downloads are disabled")
+            }
+            KokoroFailure::Failed => format!("{operation} failed"),
+        };
+        Self { failure, message }
+    }
+
+    fn detailed(status: i32, operation: &str, detail: String) -> Self {
+        let mut err = Self::new(status, operation);
+        err.message = format!("{}: {detail}", err.message);
+        err
+    }
+}
 
 /// Safe wrapper for the FluidAudio bridge
 pub struct FluidAudioBridge {
@@ -222,15 +444,16 @@ impl FluidAudioBridge {
         }
     }
 
-    pub fn initialize_kokoro(&self, default_voice: &str, lang: &str) -> Result<(), String> {
-        let c_voice = CString::new(default_voice).map_err(|_| "Invalid voice")?;
-        let c_lang = CString::new(lang).map_err(|_| "Invalid lang")?;
+    pub fn initialize_kokoro(&self, default_voice: &str, lang: &str) -> Result<(), KokoroError> {
+        let invalid = |what: &str| KokoroError::detailed(-1, "initialize Kokoro", what.to_string());
+        let c_voice = CString::new(default_voice).map_err(|_| invalid("invalid voice"))?;
+        let c_lang = CString::new(lang).map_err(|_| invalid("invalid lang"))?;
         let result =
             unsafe { fluidaudio_initialize_kokoro(self.ptr, c_voice.as_ptr(), c_lang.as_ptr()) };
         if result == 0 {
             Ok(())
         } else {
-            Err("Failed to initialize Kokoro".to_string())
+            Err(KokoroError::new(result, "initialize Kokoro"))
         }
     }
 
@@ -254,10 +477,11 @@ impl FluidAudioBridge {
         default_voice: &str,
         lang: &str,
         compute_units: &str,
-    ) -> Result<(), String> {
-        let c_voice = CString::new(default_voice).map_err(|_| "Invalid voice")?;
-        let c_lang = CString::new(lang).map_err(|_| "Invalid lang")?;
-        let c_units = CString::new(compute_units).map_err(|_| "Invalid compute units")?;
+    ) -> Result<(), KokoroError> {
+        let invalid = |what: &str| KokoroError::detailed(-1, "initialize Kokoro", what.to_string());
+        let c_voice = CString::new(default_voice).map_err(|_| invalid("invalid voice"))?;
+        let c_lang = CString::new(lang).map_err(|_| invalid("invalid lang"))?;
+        let c_units = CString::new(compute_units).map_err(|_| invalid("invalid compute units"))?;
         let result = unsafe {
             fluidaudio_initialize_kokoro_with_compute_units(
                 self.ptr,
@@ -269,17 +493,25 @@ impl FluidAudioBridge {
         if result == 0 {
             Ok(())
         } else {
-            Err(format!(
-                "Failed to initialize Kokoro (compute units: {compute_units})"
+            Err(KokoroError::detailed(
+                result,
+                "initialize Kokoro",
+                format!("compute units: {compute_units}"),
             ))
         }
     }
 
     /// Synthesize `text` with `voice` at `speed`; returns the complete WAV bytes
     /// produced by FluidAudio's KokoroAneManager (24 kHz mono 16-bit PCM (i16), peak-normalized).
-    pub fn kokoro_synthesize(&self, text: &str, voice: &str, speed: f32) -> Result<Vec<u8>, String> {
-        let c_text = CString::new(text).map_err(|_| "Invalid text")?;
-        let c_voice = CString::new(voice).map_err(|_| "Invalid voice")?;
+    pub fn kokoro_synthesize(
+        &self,
+        text: &str,
+        voice: &str,
+        speed: f32,
+    ) -> Result<Vec<u8>, KokoroError> {
+        let invalid = |what: &str| KokoroError::detailed(-1, "synthesize", what.to_string());
+        let c_text = CString::new(text).map_err(|_| invalid("invalid text"))?;
+        let c_voice = CString::new(voice).map_err(|_| invalid("invalid voice"))?;
         let mut out_bytes: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
 
@@ -295,14 +527,18 @@ impl FluidAudioBridge {
         };
 
         if result != 0 {
-            return Err("Kokoro synthesis failed".to_string());
+            return Err(KokoroError::new(result, "synthesize"));
         }
         if out_bytes.is_null() || out_len == 0 {
             // On a success return Swift may still have handed us a (possibly
             // zero-length) allocation; free it (null-safe) so the empty-audio
             // path can't leak.
             unsafe { fluidaudio_kokoro_free_bytes(out_bytes) };
-            return Err("Kokoro returned no audio".to_string());
+            return Err(KokoroError::detailed(
+                -1,
+                "synthesize",
+                "no audio".to_string(),
+            ));
         }
 
         // SAFETY: the Swift side allocated `out_len` bytes at `out_bytes`; copy
@@ -314,6 +550,37 @@ impl FluidAudioBridge {
 
     pub fn is_kokoro_available(&self) -> bool {
         unsafe { fluidaudio_is_kokoro_available(self.ptr) != 0 }
+    }
+
+    pub fn set_kokoro_english_lexicon(&self, entries: &[(&str, &str)]) -> Result<(), KokoroError> {
+        let invalid = |what: String| KokoroError::detailed(-1, "set the English lexicon", what);
+        let mut words = Vec::with_capacity(entries.len());
+        let mut phonemes = Vec::with_capacity(entries.len());
+        for (word, ipa) in entries {
+            words.push(CString::new(*word).map_err(|_| invalid(format!("invalid word '{word}'")))?);
+            phonemes.push(
+                CString::new(*ipa)
+                    .map_err(|_| invalid(format!("invalid phonemes for '{word}'")))?,
+            );
+        }
+        let word_ptrs: Vec<*const i8> = words.iter().map(|s| s.as_ptr()).collect();
+        let phoneme_ptrs: Vec<*const i8> = phonemes.iter().map(|s| s.as_ptr()).collect();
+
+        // SAFETY: both arrays hold `entries.len()` live pointers into `words` /
+        // `phonemes`, which outlive the call; Swift copies the strings.
+        let result = unsafe {
+            fluidaudio_kokoro_set_english_lexicon(
+                self.ptr,
+                word_ptrs.as_ptr(),
+                phoneme_ptrs.as_ptr(),
+                entries.len(),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(KokoroError::new(result, "set the English lexicon"))
+        }
     }
 
     /// Pre-compile the diarization `.mlpackage` to its stable `.mlmodelc` sibling
@@ -370,6 +637,71 @@ impl FluidAudioBridge {
                 count,
             )
         })
+    }
+
+    /// `diarize_file_with_models` plus progress, cancellation and compute-unit choice.
+    /// `observer` is called from the diarizer's thread while this one is parked.
+    pub fn diarize_file_with_models_controlled(
+        &self,
+        audio_path: &str,
+        model_path: &str,
+        compute_units: &str,
+        cancel: Option<&DiarizeCancelToken>,
+        observer: Option<&mut (dyn FnMut(DiarizeEvent) + Send)>,
+    ) -> Result<DiarizeOutcome, String> {
+        let c_audio = CString::new(audio_path).map_err(|_| "Invalid audio path")?;
+        let c_model = CString::new(model_path).map_err(|_| "Invalid model path")?;
+        let c_units = CString::new(compute_units).map_err(|_| "Invalid compute units")?;
+
+        let mut speaker_ids_ptr: *mut *mut i8 = std::ptr::null_mut();
+        let mut start_times_ptr: *mut f32 = std::ptr::null_mut();
+        let mut end_times_ptr: *mut f32 = std::ptr::null_mut();
+        let mut quality_scores_ptr: *mut f32 = std::ptr::null_mut();
+        let mut count: u32 = 0;
+
+        let mut callback = observer;
+        let (ready, progress, context) = match callback.as_mut() {
+            Some(cb) => (
+                Some(diarize_model_ready_trampoline as DiarizeModelReadyTrampoline),
+                Some(diarize_progress_trampoline as DiarizeProgressTrampoline),
+                cb as *mut &mut (dyn FnMut(DiarizeEvent) + Send) as *mut std::ffi::c_void,
+            ),
+            None => (None, None, std::ptr::null_mut()),
+        };
+
+        let result = unsafe {
+            fluidaudio_diarize_file_with_models_controlled(
+                self.ptr,
+                c_audio.as_ptr(),
+                c_model.as_ptr(),
+                c_units.as_ptr(),
+                cancel.map_or(std::ptr::null_mut(), DiarizeCancelToken::as_ptr),
+                ready,
+                progress,
+                context,
+                &mut speaker_ids_ptr,
+                &mut start_times_ptr,
+                &mut end_times_ptr,
+                &mut quality_scores_ptr,
+                &mut count,
+            )
+        };
+
+        match result {
+            0 => Ok(DiarizeOutcome::Completed(unsafe {
+                collect_diarization_segments(
+                    speaker_ids_ptr,
+                    start_times_ptr,
+                    end_times_ptr,
+                    quality_scores_ptr,
+                    count,
+                )
+            })),
+            -2 => Ok(DiarizeOutcome::Cancelled),
+            _ => Err(format!(
+                "Diarization (model path) failed (compute units: {compute_units})"
+            )),
+        }
     }
 
     pub fn transcribe_file(&self, path: &str) -> Result<AsrResult, String> {
@@ -736,9 +1068,8 @@ impl FluidAudioBridge {
     pub fn itn_normalize_sentence(&self, text: &str) -> Result<String, String> {
         let c_text = CString::new(text).map_err(|_| "Invalid text (NUL byte)")?;
         let mut out_ptr: *mut i8 = std::ptr::null_mut();
-        let status = unsafe {
-            fluidaudio_itn_normalize_sentence(self.ptr, c_text.as_ptr(), &mut out_ptr)
-        };
+        let status =
+            unsafe { fluidaudio_itn_normalize_sentence(self.ptr, c_text.as_ptr(), &mut out_ptr) };
         if status != 0 {
             return Err("ITN normalize_sentence failed".to_string());
         }
