@@ -322,8 +322,6 @@ impl FluidAudioBridge {
         unsafe { fluidaudio_is_kokoro_available(self.ptr) != 0 }
     }
 
-    /// Install (or clear) English pronunciation overrides on the initialized
-    /// Kokoro engine. An empty slice clears the table.
     pub fn set_kokoro_english_lexicon(&self, entries: &[(&str, &str)]) -> Result<(), String> {
         let mut words = Vec::with_capacity(entries.len());
         let mut phonemes = Vec::with_capacity(entries.len());
