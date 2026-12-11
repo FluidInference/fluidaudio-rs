@@ -38,10 +38,7 @@ fn is_japanese_script(c: char) -> bool {
 #[test]
 #[ignore = "needs the Cohere 2.0 Nano q8 model in FLUIDAUDIO_COHERE_DIR"]
 fn transcribes_english_and_japanese() {
-    let Ok(dir) = std::env::var("FLUIDAUDIO_COHERE_DIR") else {
-        eprintln!("skipped: FLUIDAUDIO_COHERE_DIR is not set");
-        return;
-    };
+    let dir = std::env::var("FLUIDAUDIO_COHERE_DIR").expect("FLUIDAUDIO_COHERE_DIR");
     let audio = FluidAudio::new().expect("bridge");
     audio.init_cohere(&dir).expect("load Cohere 2.0 Nano");
     assert!(audio.is_cohere_available());
