@@ -11,10 +11,9 @@
 //! with `#[ignore]` and can be run via:
 //!     cargo test --test ffi_bindings -- --ignored
 //!
-//! The diarization tests are *not* ignored: they need no download, only a staged
-//! Sortformer package named by `FLUIDAUDIO_TEST_DIARIZE_MODEL` /
-//! `FLUIDAUDIO_TEST_DIARIZE_AUDIO`, and skip themselves when it is absent — so a
-//! machine that has one runs them by default rather than only on request.
+//! The run-time diarization tests need no download, only a staged Sortformer
+//! package named by `FLUIDAUDIO_TEST_DIARIZE_MODEL` /
+//! `FLUIDAUDIO_TEST_DIARIZE_AUDIO`; they are ignored, and fail when run without it.
 
 use fluidaudio_rs::{
     DiarizeCancelToken, DiarizeComputeUnits, DiarizeEvent, DiarizeOutcome, DiarizeProgress,
@@ -508,11 +507,9 @@ fn controlled_diarize_returns_file_not_found() {
 /// Runs against the caller's staged Sortformer package via
 /// `FLUIDAUDIO_TEST_DIARIZE_MODEL`; without it there is nothing to diarize.
 #[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
 fn diarize_honours_a_cancel_requested_before_the_call() {
-    let (audio_path, model_path) = match diarize_test_inputs() {
-        Some(paths) => paths,
-        None => return,
-    };
+    let (audio_path, model_path) = diarize_test_inputs();
     let audio = FluidAudio::new().expect("bridge");
     let token = DiarizeCancelToken::new();
     token.cancel();
@@ -532,11 +529,9 @@ fn diarize_honours_a_cancel_requested_before_the_call() {
 /// The model-ready marker fires exactly once, before any chunk: that ordering is what
 /// lets a caller bound the model load and the audio processing separately.
 #[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
 fn diarize_signals_model_ready_before_the_first_chunk() {
-    let (audio_path, model_path) = match diarize_test_inputs() {
-        Some(paths) => paths,
-        None => return,
-    };
+    let (audio_path, model_path) = diarize_test_inputs();
     let audio = FluidAudio::new().expect("bridge");
     let mut events: Vec<DiarizeEvent> = Vec::new();
     let mut record = |e: DiarizeEvent| events.push(e);
@@ -568,11 +563,9 @@ fn diarize_signals_model_ready_before_the_first_chunk() {
 
 /// Progress fires per chunk and advances monotonically to the full sample count.
 #[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
 fn diarize_reports_monotonic_progress() {
-    let (audio_path, model_path) = match diarize_test_inputs() {
-        Some(paths) => paths,
-        None => return,
-    };
+    let (audio_path, model_path) = diarize_test_inputs();
     let audio = FluidAudio::new().expect("bridge");
     let mut ticks: Vec<DiarizeProgress> = Vec::new();
     let mut record = |e: DiarizeEvent| {
@@ -612,11 +605,9 @@ fn diarize_reports_monotonic_progress() {
 
 /// Cancelling mid-run stops within a chunk instead of running to completion.
 #[test]
+#[ignore = "needs a staged Sortformer package: FLUIDAUDIO_TEST_DIARIZE_MODEL and FLUIDAUDIO_TEST_DIARIZE_AUDIO"]
 fn diarize_cancels_mid_run() {
-    let (audio_path, model_path) = match diarize_test_inputs() {
-        Some(paths) => paths,
-        None => return,
-    };
+    let (audio_path, model_path) = diarize_test_inputs();
     let audio = FluidAudio::new().expect("bridge");
     let token = std::sync::Arc::new(DiarizeCancelToken::new());
     let trip = std::sync::Arc::clone(&token);
@@ -640,10 +631,12 @@ fn diarize_cancels_mid_run() {
     assert!(matches!(outcome, DiarizeOutcome::Cancelled));
 }
 
-/// Audio and model paths for the diarization tests, or `None` when the caller
-/// has not staged a Sortformer package to test against.
-fn diarize_test_inputs() -> Option<(String, String)> {
-    let model = std::env::var("FLUIDAUDIO_TEST_DIARIZE_MODEL").ok()?;
-    let audio = std::env::var("FLUIDAUDIO_TEST_DIARIZE_AUDIO").ok()?;
-    Some((audio, model))
+/// Audio and model paths for the diarization tests, from the caller's staged
+/// Sortformer package.
+fn diarize_test_inputs() -> (String, String) {
+    let model =
+        std::env::var("FLUIDAUDIO_TEST_DIARIZE_MODEL").expect("FLUIDAUDIO_TEST_DIARIZE_MODEL");
+    let audio =
+        std::env::var("FLUIDAUDIO_TEST_DIARIZE_AUDIO").expect("FLUIDAUDIO_TEST_DIARIZE_AUDIO");
+    (audio, model)
 }
