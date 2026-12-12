@@ -85,6 +85,32 @@ impl From<ffi::KokoroError> for FluidAudioError {
     }
 }
 
+impl From<ffi::CohereError> for FluidAudioError {
+    fn from(e: ffi::CohereError) -> Self {
+        match e.failure {
+            ffi::CohereFailure::NotInitialized => FluidAudioError::NotInitialized(e.message),
+            ffi::CohereFailure::InvalidArgument => FluidAudioError::BridgeError(e.message),
+            ffi::CohereFailure::Failed => FluidAudioError::TranscriptionFailed(e.message),
+        }
+    }
+}
+
+/// Transcript style of Cohere Transcribe 2.0 Nano.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohereTranscriptMode {
+    Verbatim,
+    Clean,
+}
+
+impl CohereTranscriptMode {
+    fn ffi_code(self) -> i32 {
+        match self {
+            CohereTranscriptMode::Verbatim => 0,
+            CohereTranscriptMode::Clean => 1,
+        }
+    }
+}
+
 /// Turn FluidAudio's offline-only enforcement on or off, process-wide.
 ///
 /// With it on, `ModelHub.download`, `fetchFile`, `fetchWithAuth`, the HF tree
@@ -808,6 +834,66 @@ impl FluidAudio {
     ) -> Result<(), FluidAudioError> {
         self.bridge
             .set_kokoro_english_lexicon(entries)
+            .map_err(FluidAudioError::from)
+    }
+
+    // ========== Cohere Transcribe 2.0 Nano ==========
+
+    /// Loads Cohere Transcribe 2.0 Nano from a local directory holding the contents of
+    /// huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml `q8/` (encoder, decoder, vocab).
+    /// Never downloads: a missing or incomplete dir is an error naming the dir.
+    ///
+    /// Encoder and decoder run on FluidAudio's default compute units (Neural Engine).
+    pub fn init_cohere<P: AsRef<Path>>(&self, model_dir: P) -> Result<(), FluidAudioError> {
+        let dir = model_dir.as_ref();
+        let dir_str = dir.to_str().ok_or_else(|| {
+            FluidAudioError::BridgeError(format!(
+                "Cohere model dir {} is not valid UTF-8",
+                dir.display()
+            ))
+        })?;
+        self.bridge
+            .initialize_cohere(dir_str)
+            .map_err(FluidAudioError::from)
+    }
+
+    /// Check if Cohere Transcribe is loaded and ready.
+    pub fn is_cohere_available(&self) -> bool {
+        self.bridge.is_cohere_available()
+    }
+
+    /// Transcribe an audio file (any format and rate AVFoundation reads; resampled to 16 kHz mono).
+    ///
+    /// `language`: ISO 639-1 code (en, de, es, fr, it, pt, nl, pl, el, ar, ja, zh, ko, vi) or None to let the model detect.
+    /// Any other code is an error that names the code; it never falls back silently.
+    pub fn transcribe_cohere_file<P: AsRef<Path>>(
+        &self,
+        path: P,
+        language: Option<&str>,
+        mode: CohereTranscriptMode,
+    ) -> Result<String, FluidAudioError> {
+        let path = path.as_ref();
+        let path_str = path.to_str().ok_or_else(|| {
+            FluidAudioError::BridgeError(format!("path {} is not valid UTF-8", path.display()))
+        })?;
+        if !path.exists() {
+            return Err(FluidAudioError::FileNotFound(path_str.to_string()));
+        }
+        self.bridge
+            .cohere_transcribe_file(path_str, language, mode.ffi_code())
+            .map_err(FluidAudioError::from)
+    }
+
+    /// Transcribe 16 kHz mono f32 samples. `language` and errors as in
+    /// [`transcribe_cohere_file`](Self::transcribe_cohere_file).
+    pub fn transcribe_cohere_samples(
+        &self,
+        samples: &[f32],
+        language: Option<&str>,
+        mode: CohereTranscriptMode,
+    ) -> Result<String, FluidAudioError> {
+        self.bridge
+            .cohere_transcribe_samples(samples, language, mode.ffi_code())
             .map_err(FluidAudioError::from)
     }
 

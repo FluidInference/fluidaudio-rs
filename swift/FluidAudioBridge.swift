@@ -24,6 +24,7 @@ class FluidAudioBridgeInternal {
     private var diarizerManager: OfflineDiarizerManager?
     private var streamingAsrManager: SlidingWindowAsrManager?
     private var kokoroManager: KokoroAneManager?
+    var cohereModels: CoherePipeline.LoadedModels?
     // Model-path diarization: retain the loaded MLModel (the ~4s-to-load part) keyed by
     // model path so repeated in-process diarize calls skip the reload. Guarded by a lock
     // — the Rust bridge is Send+Sync and may be entered concurrently from multiple threads.
@@ -883,6 +884,7 @@ class FluidAudioBridgeInternal {
         sortformerCacheLock.unlock()
         streamingAsrManager = nil
         kokoroManager = nil
+        cohereModels = nil
     }
 }
 

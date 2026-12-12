@@ -16,8 +16,8 @@
 //! `FLUIDAUDIO_TEST_DIARIZE_AUDIO`; they are ignored, and fail when run without it.
 
 use fluidaudio_rs::{
-    DiarizeCancelToken, DiarizeComputeUnits, DiarizeEvent, DiarizeOutcome, DiarizeProgress,
-    FluidAudio, FluidAudioError, KokoroComputeUnits,
+    CohereTranscriptMode, DiarizeCancelToken, DiarizeComputeUnits, DiarizeEvent, DiarizeOutcome,
+    DiarizeProgress, FluidAudio, FluidAudioError, KokoroComputeUnits,
 };
 
 /// The bridge can be created and dropped without panicking. Drop must not
@@ -696,4 +696,59 @@ fn diarize_test_inputs() -> (String, String) {
     let audio =
         std::env::var("FLUIDAUDIO_TEST_DIARIZE_AUDIO").expect("FLUIDAUDIO_TEST_DIARIZE_AUDIO");
     (audio, model)
+}
+
+/// An unsupported Cohere language is refused by name, with or without a model.
+#[test]
+fn cohere_rejects_an_unsupported_language_by_name() {
+    let audio = FluidAudio::new().expect("bridge creation");
+    let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cohere_en.wav");
+
+    let err = audio
+        .transcribe_cohere_file(clip, Some("ru"), CohereTranscriptMode::Verbatim)
+        .expect_err("ru is not a Cohere language");
+    assert!(
+        matches!(&err, FluidAudioError::BridgeError(m) if m.contains("'ru'")),
+        "{err:?}"
+    );
+
+    let err = audio
+        .transcribe_cohere_samples(&[0.0_f32; 16_000], Some("ru"), CohereTranscriptMode::Clean)
+        .expect_err("ru is not a Cohere language");
+    assert!(
+        matches!(&err, FluidAudioError::BridgeError(m) if m.contains("'ru'")),
+        "{err:?}"
+    );
+}
+
+/// Transcribing before `init_cohere` is a `NotInitialized` error, not a crash.
+#[test]
+fn cohere_transcribe_before_init_errors() {
+    let audio = FluidAudio::new().expect("bridge creation");
+    assert!(!audio.is_cohere_available());
+    let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cohere_en.wav");
+
+    let err = audio
+        .transcribe_cohere_file(clip, Some("en"), CohereTranscriptMode::Verbatim)
+        .expect_err("no model loaded");
+    assert!(matches!(err, FluidAudioError::NotInitialized(_)), "{err:?}");
+
+    let err = audio
+        .transcribe_cohere_samples(&[0.0_f32; 16_000], None, CohereTranscriptMode::Verbatim)
+        .expect_err("no model loaded");
+    assert!(matches!(err, FluidAudioError::NotInitialized(_)), "{err:?}");
+}
+
+/// A model dir without the Nano's files fails naming the dir, and loads nothing.
+#[test]
+fn cohere_init_from_an_incomplete_dir_names_it() {
+    let audio = FluidAudio::new().expect("bridge creation");
+    let dir = std::env::temp_dir().join(format!("cohere-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create empty dir");
+
+    let err = audio.init_cohere(&dir).expect_err("empty dir");
+    let _ = std::fs::remove_dir(&dir);
+    assert!(err.to_string().contains(dir.to_str().unwrap()), "{err}");
+    assert!(err.to_string().contains("cohere_encoder.mlmodelc"), "{err}");
+    assert!(!audio.is_cohere_available());
 }

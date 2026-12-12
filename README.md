@@ -9,6 +9,7 @@ Rust bindings for [FluidAudio](https://github.com/FluidInference/FluidAudio) - a
     - Regular ASR for maximum accuracy
     - Streaming ASR for 99.5% less memory usage
     - Real-time sample transcription
+  - **Cohere Transcribe 2.0 Nano** - 14 languages (including Arabic, Japanese, Chinese, Korean, Vietnamese), with language detection
 - **VAD (Voice Activity Detection)** - Detect speech segments in audio
 - **Speaker Diarization** - Identify and label different speakers in audio
 
@@ -185,6 +186,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             seg.start_time, seg.end_time, seg.speaker_id
         );
     }
+
+    Ok(())
+}
+```
+
+### Cohere Transcribe 2.0 Nano
+
+Loads from a local copy of the `q8/` folder of
+[FluidInference/cohere-transcribe-2.0-nano-coreml](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml)
+and never downloads it.
+
+```rust
+use fluidaudio_rs::{CohereTranscriptMode, FluidAudio};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let audio = FluidAudio::new()?;
+    audio.init_cohere("/path/to/cohere-transcribe-2.0-nano-coreml/q8")?;
+
+    // Name the language (en, de, es, fr, it, pt, nl, pl, el, ar, ja, zh, ko, vi)...
+    let ja = audio.transcribe_cohere_file("japanese.wav", Some("ja"), CohereTranscriptMode::Verbatim)?;
+    println!("{ja}");
+
+    // ...or pass None to let the model detect it. 16 kHz mono samples work too.
+    let samples: Vec<f32> = vec![0.0; 16_000];
+    let any = audio.transcribe_cohere_samples(&samples, None, CohereTranscriptMode::Clean)?;
+    println!("{any}");
 
     Ok(())
 }
