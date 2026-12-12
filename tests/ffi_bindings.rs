@@ -29,8 +29,30 @@ fn bridge_create_and_drop_is_safe() {
     drop(audio);
 }
 
-/// Multiple bridges can coexist. The Swift side maintains a `globalBridge`
-/// pointer for compatibility but each Rust handle owns its own retained
+/// Bridges created and dropped on several threads at once must each stay alive
+/// until their own handle drops. A Swift global written on every create and
+/// destroy let two threads release the same bridge, so a live one was freed and
+/// its drop crashed with SIGSEGV in about 1% of test-binary runs (#36). Without
+/// the fix this test crashes the binary within a few hundred iterations.
+#[test]
+fn bridges_created_and_dropped_concurrently_stay_valid() {
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for _ in 0..300 {
+                    let audio = FluidAudio::new().expect("bridge creation");
+                    assert!(!audio.is_asr_available());
+                    drop(audio);
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("bridge thread panicked");
+    }
+}
+
+/// Multiple bridges can coexist. Each Rust handle owns its own retained Swift
 /// instance, so creating a second bridge must not invalidate the first.
 #[test]
 fn multiple_bridges_can_be_created() {
