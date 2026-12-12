@@ -58,6 +58,13 @@ pub enum FluidAudioError {
     #[error("Audio file not found: {0}")]
     FileNotFound(String),
 
+    /// A model asset was absent and [`set_offline_mode`] blocked fetching it.
+    /// Distinct from [`Self::FileNotFound`], which is about the caller's own
+    /// audio input: this one is fixed by staging the asset, not by pointing
+    /// somewhere else.
+    #[error("Model assets unavailable while offline: {0}")]
+    AssetsUnavailable(String),
+
     #[error("Swift bridge error: {0}")]
     BridgeError(String),
 }
@@ -66,6 +73,56 @@ impl From<String> for FluidAudioError {
     fn from(s: String) -> Self {
         FluidAudioError::BridgeError(s)
     }
+}
+
+impl From<ffi::KokoroError> for FluidAudioError {
+    fn from(e: ffi::KokoroError) -> Self {
+        match e.failure {
+            ffi::KokoroFailure::NotInitialized => FluidAudioError::NotInitialized(e.message),
+            ffi::KokoroFailure::AssetsUnavailable => FluidAudioError::AssetsUnavailable(e.message),
+            ffi::KokoroFailure::Failed => FluidAudioError::BridgeError(e.message),
+        }
+    }
+}
+
+/// Turn FluidAudio's offline-only enforcement on or off, process-wide.
+///
+/// With it on, `ModelHub.download`, `fetchFile`, `fetchWithAuth`, the HF tree
+/// walk and `loadModels`' retry-with-redownload fallback all fail instead of
+/// reaching HuggingFace; a Kokoro call that needed one of them comes back as
+/// [`FluidAudioError::AssetsUnavailable`]. Upstream reads the flag per request,
+/// so set it before touching any loader — flipping it mid-download only stops
+/// the next one.
+///
+/// # Why this is two mechanisms
+///
+/// Upstream's flag alone leaves a hole: at FluidAudio 0.15.7 `AssetDownloader`
+/// uses the shared session and consults no flag, so `ensureVoicePack`,
+/// `ensureEnglishLexicon`, `ensureMandarinG2P`, `ensureMandarinJiebaHmm` and
+/// `ensureMandarinG2pw` would still reach the network. They all build their URLs
+/// through `ModelRegistry.resolveModel`, so this also repoints
+/// `ModelRegistry.baseURL` at an unresolvable scheme — see
+/// [`model_registry_base_url`] — which fails them locally and instantly. Each is
+/// best-effort upstream, so they degrade to dict-only Mandarin / BART-only
+/// English rather than erroring.
+///
+/// Enforcement is not a substitute for having the assets: an application still
+/// has to stage what it needs. This only guarantees that a gap surfaces as a
+/// failure instead of as a download.
+pub fn set_offline_mode(enabled: bool) {
+    ffi::set_offline_mode(enabled)
+}
+
+/// Current state of the process-global offline flag.
+pub fn offline_mode() -> bool {
+    ffi::offline_mode()
+}
+
+/// The registry base every FluidAudio download URL is built from — HuggingFace
+/// unless a mirror was configured, and an unresolvable scheme while
+/// [`set_offline_mode`] is on.
+pub fn model_registry_base_url() -> String {
+    ffi::model_registry_base_url()
 }
 
 /// CoreML compute-unit preset for the Kokoro TTS pipeline.
