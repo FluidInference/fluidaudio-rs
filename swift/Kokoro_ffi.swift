@@ -7,13 +7,6 @@ import Foundation
 // @_cdecl pattern in FluidAudioBridge.swift: recover the bridge from the opaque
 // pointer, call the (synchronous) internal method, marshal the result out.
 
-/// Emit a diagnostic to stderr. `synthesize` returns raw WAV bytes that callers
-/// typically stream to stdout (see examples/kokoro.rs), so diagnostics must not
-/// go to stdout or they corrupt the audio stream.
-private func kokoroLog(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
-}
-
 /// Failure codes these entry points return. Kept distinct from a blanket `-1`
 /// because a caller cannot act on the three the same way: a missing asset under
 /// offline mode is fixed by staging it, an uninitialized engine is a call-order
@@ -29,7 +22,7 @@ enum KokoroStatus {
 
 /// Log `error` and map it onto a `KokoroStatus`.
 private func kokoroFailure(_ context: String, _ error: Error) -> Int32 {
-    kokoroLog("\(context): \(error)")
+    bridgeLog("\(context): \(error)")
     if let download = error as? DownloadError {
         switch download {
         case .networkDisabled, .modelMissing:
@@ -82,7 +75,7 @@ private func initializeKokoro(
     } else if let parsed = TtsComputeUnitPreset(cliValue: unitsString) {
         preset = parsed
     } else {
-        kokoroLog(
+        bridgeLog(
             "Kokoro init error: unknown compute-units preset '\(unitsString)' "
                 + "(expected one of: \(TtsComputeUnitPreset.allCases.map(\.cliValue).joined(separator: ", ")))")
         return KokoroStatus.failed
@@ -172,12 +165,12 @@ public func fluidaudio_kokoro_set_english_lexicon(
     var entries: [String: String] = [:]
     if count > 0 {
         guard let words = words, let phonemes = phonemes else {
-            kokoroLog("Kokoro lexicon error: \(count) entries requested with a NULL array")
+            bridgeLog("Kokoro lexicon error: \(count) entries requested with a NULL array")
             return KokoroStatus.failed
         }
         for index in 0..<Int(count) {
             guard let word = words[index], let ipa = phonemes[index] else {
-                kokoroLog("Kokoro lexicon error: NULL string at index \(index)")
+                bridgeLog("Kokoro lexicon error: NULL string at index \(index)")
                 return KokoroStatus.failed
             }
             entries[String(cString: word)] = String(cString: ipa)

@@ -5,6 +5,12 @@ import CryptoKit
 import FluidAudio
 import Darwin
 
+/// Emit a diagnostic to stderr. Embedders write their own output to stdout (WAV bytes from
+/// `synthesize`, transcripts, JSON), so the bridge must never print there.
+func bridgeLog(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+
 // MARK: - Bridge Class
 
 /// Internal bridge class that wraps FluidAudio
@@ -939,7 +945,7 @@ public func fluidaudio_initialize_asr(_ ptr: UnsafeMutableRawPointer?) -> Int32 
         try bridge.initializeAsr()
         return 0
     } catch {
-        print("ASR init error: \(error)")
+        bridgeLog("ASR init error: \(error)")
         return -1
     }
 }
@@ -971,7 +977,7 @@ public func fluidaudio_transcribe_file(
         )
         return 0
     } catch {
-        print("Transcribe error: \(error)")
+        bridgeLog("Transcribe error: \(error)")
         return -1
     }
 }
@@ -1021,7 +1027,7 @@ public func fluidaudio_transcribe_file_with_words(
         )
         return 0
     } catch {
-        print("Transcribe with words error: \(error)")
+        bridgeLog("Transcribe with words error: \(error)")
         return -1
     }
 }
@@ -1054,7 +1060,7 @@ public func fluidaudio_transcribe_samples(
         )
         return 0
     } catch {
-        print("Transcribe samples error: \(error)")
+        bridgeLog("Transcribe samples error: \(error)")
         return -1
     }
 }
@@ -1100,7 +1106,7 @@ public func fluidaudio_transcribe_samples_with_words(
         )
         return 0
     } catch {
-        print("Transcribe samples with words error: \(error)")
+        bridgeLog("Transcribe samples with words error: \(error)")
         return -1
     }
 }
@@ -1193,7 +1199,7 @@ public func fluidaudio_initialize_streaming_asr(_ ptr: UnsafeMutableRawPointer?)
         try bridge.initializeStreamingAsr()
         return 0
     } catch {
-        print("Streaming ASR init error: \(error)")
+        bridgeLog("Streaming ASR init error: \(error)")
         return -1
     }
 }
@@ -1206,7 +1212,7 @@ public func fluidaudio_streaming_asr_start(_ ptr: UnsafeMutableRawPointer?) -> I
         try bridge.streamingAsrStart()
         return 0
     } catch {
-        print("Streaming ASR start error: \(error)")
+        bridgeLog("Streaming ASR start error: \(error)")
         return -1
     }
 }
@@ -1226,7 +1232,7 @@ public func fluidaudio_streaming_asr_feed(
         try bridge.streamingAsrFeed(samplesArray)
         return 0
     } catch {
-        print("Streaming ASR feed error: \(error)")
+        bridgeLog("Streaming ASR feed error: \(error)")
         return -1
     }
 }
@@ -1249,7 +1255,7 @@ public func fluidaudio_streaming_asr_finish(
 
         return 0
     } catch {
-        print("Streaming ASR finish error: \(error)")
+        bridgeLog("Streaming ASR finish error: \(error)")
         return -1
     }
 }
@@ -1284,7 +1290,7 @@ public func fluidaudio_transcribe_file_streaming(
 
         return 0
     } catch {
-        print("Streaming transcribe file error: \(error)")
+        bridgeLog("Streaming transcribe file error: \(error)")
         return -1
     }
 }
@@ -1306,7 +1312,7 @@ public func fluidaudio_initialize_vad(_ ptr: UnsafeMutableRawPointer?, _ thresho
         try bridge.initializeVad(threshold)
         return 0
     } catch {
-        print("VAD init error: \(error)")
+        bridgeLog("VAD init error: \(error)")
         return -1
     }
 }
@@ -1328,7 +1334,7 @@ public func fluidaudio_initialize_diarization(_ ptr: UnsafeMutableRawPointer?, _
         try bridge.initializeDiarization(threshold)
         return 0
     } catch {
-        print("Diarization init error: \(error)")
+        bridgeLog("Diarization init error: \(error)")
         return -1
     }
 }
@@ -1363,7 +1369,7 @@ public func fluidaudio_diarize_file(
         )
         return 0
     } catch {
-        print("Diarize error: \(error)")
+        bridgeLog("Diarize error: \(error)")
         return -1
     }
 }
@@ -1483,7 +1489,7 @@ public func fluidaudio_vad_process_file(
         )
         return 0
     } catch {
-        print("VAD process file error: \(error)")
+        bridgeLog("VAD process file error: \(error)")
         return -1
     }
 }
@@ -1516,7 +1522,7 @@ public func fluidaudio_vad_process_samples(
         )
         return 0
     } catch {
-        print("VAD process samples error: \(error)")
+        bridgeLog("VAD process samples error: \(error)")
         return -1
     }
 }

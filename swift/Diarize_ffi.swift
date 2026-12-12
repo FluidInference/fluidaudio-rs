@@ -2,12 +2,6 @@ import CoreML
 import FluidAudio
 import Foundation
 
-/// Emit a diagnostic to stderr. Diarization callers marshal their own results, but
-/// some stream unrelated bytes on stdout, so diagnostics must not go there.
-private func diarizeLog(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
-}
-
 // MARK: - Cancellation
 
 /// Cancellation handle shared between the thread blocked in a diarize call and
@@ -90,7 +84,7 @@ private func parseDiarizeComputeUnits(_ raw: UnsafePointer<CChar>?) -> MLCompute
     if let match = diarizeComputeUnitPresets.first(where: { $0.name == value.lowercased() }) {
         return match.units
     }
-    diarizeLog(
+    bridgeLog(
         "Diarize error: unknown compute-units preset '\(value)' "
             + "(expected one of: \(diarizeComputeUnitPresets.map(\.name).joined(separator: ", ")))")
     return nil
@@ -132,7 +126,7 @@ public func fluidaudio_diarize_file_with_models(
         )
         return 0
     } catch {
-        print("Diarize (model path) error: \(error)")
+        bridgeLog("Diarize (model path) error: \(error)")
         return -1
     }
 }
@@ -199,7 +193,7 @@ public func fluidaudio_diarize_file_with_models_controlled(
     } catch is CancellationError {
         return -2
     } catch {
-        diarizeLog("Diarize (model path) error: \(error)")
+        bridgeLog("Diarize (model path) error: \(error)")
         return -1
     }
 }
@@ -222,7 +216,7 @@ public func fluidaudio_compile_diarization_model(
         try bridge.compileDiarizationModel(modelPath: String(cString: modelPath))
         return 0
     } catch {
-        print("Compile diarization model error: \(error)")
+        bridgeLog("Compile diarization model error: \(error)")
         return -1
     }
 }
