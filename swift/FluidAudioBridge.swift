@@ -247,6 +247,20 @@ class FluidAudioBridgeInternal {
         return kokoroManager != nil
     }
 
+    /// The table lives on the Kokoro manager, so this runs after `initializeKokoro`.
+    func setKokoroEnglishLexicon(_ entries: [String: String]) throws {
+        guard let manager = kokoroManager else {
+            throw BridgeError.notInitialized
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            await manager.setEnglishCustomLexicon(entries)
+            semaphore.signal()
+        }
+        semaphore.wait()
+    }
+
     func initializeVad(_ threshold: Float) throws {
         let semaphore = DispatchSemaphore(value: 0)
         var initError: Error?

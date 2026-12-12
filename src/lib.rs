@@ -585,6 +585,22 @@ impl FluidAudio {
         self.bridge.is_kokoro_available()
     }
 
+    /// Install (or clear) caller-supplied English pronunciation overrides —
+    /// FluidAudio's `KokoroAneManager.setEnglishCustomLexicon(_:)`.
+    ///
+    /// Entries are `(word, IPA)` pairs, e.g. `("JSON", "ˈdʒeɪsən")`. An empty
+    /// slice clears the table. Call after [`init_kokoro`](Self::init_kokoro);
+    /// before it, this returns an error. Only the English KokoroAne variant
+    /// reads it; Mandarin has its own hook.
+    pub fn set_kokoro_english_lexicon(
+        &self,
+        entries: &[(&str, &str)],
+    ) -> Result<(), FluidAudioError> {
+        self.bridge
+            .set_kokoro_english_lexicon(entries)
+            .map_err(FluidAudioError::from)
+    }
+
     // ========== System Info ==========
 
     /// Get system information
