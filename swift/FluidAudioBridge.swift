@@ -901,13 +901,14 @@ enum BridgeError: Error {
 
 // MARK: - C FFI Functions
 
-/// Storage for bridge instances (simple approach - use a single global for now)
-private var globalBridge: FluidAudioBridgeInternal?
+// Each bridge is owned by the caller through the +1 retain `passRetained` hands out and
+// `fluidaudio_bridge_destroy` takes back. There is deliberately no global reference to
+// the most recent bridge: an unsynchronized global written on every create and destroy
+// let two threads release the same bridge, freeing one still in use (#36).
 
 @_cdecl("fluidaudio_bridge_create")
 public func fluidaudio_bridge_create() -> UnsafeMutableRawPointer? {
     let bridge = FluidAudioBridgeInternal()
-    globalBridge = bridge
     return Unmanaged.passRetained(bridge).toOpaque()
 }
 
@@ -923,7 +924,6 @@ public func fluidaudio_bridge_create_with_models_dir(
         root = URL(fileURLWithPath: path, isDirectory: true)
     }
     let bridge = FluidAudioBridgeInternal(modelsRoot: root)
-    globalBridge = bridge
     return Unmanaged.passRetained(bridge).toOpaque()
 }
 
@@ -932,9 +932,6 @@ public func fluidaudio_bridge_destroy(_ ptr: UnsafeMutableRawPointer?) {
     guard let ptr = ptr else { return }
     let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeRetainedValue()
     bridge.cleanup()
-    if globalBridge === bridge {
-        globalBridge = nil
-    }
 }
 
 @_cdecl("fluidaudio_initialize_asr")
