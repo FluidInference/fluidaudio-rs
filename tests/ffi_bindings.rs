@@ -809,6 +809,15 @@ fn cohere_init_from_an_incomplete_dir_names_it() {
     let err = audio.init_cohere(&dir).expect_err("empty dir");
     let _ = std::fs::remove_dir(&dir);
     assert!(err.to_string().contains(dir.to_str().unwrap()), "{err}");
-    assert!(err.to_string().contains("cohere_encoder.mlmodelc"), "{err}");
+    // The newest file of each kind is named: the `x * x` exports (FluidAudio #1242).
+    assert!(
+        err.to_string().contains("cohere_encoder_v3.mlmodelc"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("cohere_decoder_cache_external_v4.mlmodelc"),
+        "{err}"
+    );
     assert!(!audio.is_cohere_available());
 }

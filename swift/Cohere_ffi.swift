@@ -20,16 +20,30 @@ private struct CohereFailure: Error {
 extension FluidAudioBridgeInternal {
     /// Loads the Nano from `dir` (the `q8/` folder of
     /// FluidInference/cohere-transcribe-2.0-nano-coreml). Reads local files only.
+    ///
+    /// `CoherePipeline.loadModels` picks the newest encoder and decoder present:
+    /// `cohere_encoder_v3` and `cohere_decoder_cache_external_v4` square with `x * x`, and
+    /// fall back to the earlier `pow` exports (which decode garbage on some Neural Engines,
+    /// FluidAudio #1242) only when they are absent. So the check asks for one file of each
+    /// kind and names the newest when none is there.
     func initializeCohere(modelDir: String) throws {
         let dir = URL(fileURLWithPath: modelDir, isDirectory: true)
-        let required = [
-            ModelNames.CohereTranscribe.encoderCompiledFile,
-            CoherePipeline.DecoderVariant.v3.compiledFileName,
-            ModelNames.CohereTranscribe.vocab,
-        ]
-        let missing = required.filter {
-            !FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path)
+        let present = { (name: String) in
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
         }
+        let alternatives: [[String]] = [
+            [
+                ModelNames.CohereTranscribe.encoderV3CompiledFile,
+                ModelNames.CohereTranscribe.encoderV2CompiledFile,
+                ModelNames.CohereTranscribe.encoderCompiledFile,
+            ],
+            [
+                CoherePipeline.DecoderVariant.v4.compiledFileName,
+                CoherePipeline.DecoderVariant.v3.compiledFileName,
+            ],
+            [ModelNames.CohereTranscribe.vocab],
+        ]
+        let missing = alternatives.filter { !$0.contains(where: present) }.map { $0[0] }
         guard missing.isEmpty else {
             throw CohereFailure(
                 status: CohereStatus.invalidArgument,
@@ -41,8 +55,10 @@ extension FluidAudioBridgeInternal {
         var loadError: Error?
         Task {
             do {
+                // The binding returns text only, so the word timestamp heads stay unloaded.
                 loaded = try await CoherePipeline.loadModels(
-                    encoderDir: dir, decoderDir: dir, vocabDir: dir, model: .transcribe2Nano)
+                    encoderDir: dir, decoderDir: dir, vocabDir: dir, model: .transcribe2Nano,
+                    wordTimestamps: false)
             } catch {
                 loadError = error
             }
